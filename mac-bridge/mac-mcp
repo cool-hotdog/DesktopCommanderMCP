@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+import os
+import plistlib
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+project = Path(__file__).resolve().parent
+session = project / ".session"
+runtime = project / "runtime/node_modules/.bin"
+agents = Path.home() / "Library/LaunchAgents"
+domain = f"gui/{os.getuid()}"
+jobs = ("local.mac-mcp.gateway", "local.mac-mcp.tunnel", "local.mac-mcp.forward")
+
+
+def launch(*args, check=True):
+    return subprocess.run(["/bin/launchctl", *args], check=check)
+
+
+def loaded(label):
+    return subprocess.run(["/bin/launchctl", "print", f"{domain}/{label}"],
+                          capture_output=True).returncode == 0
+
+
+def wait_unloaded(label, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not loaded(label):
+            return
+        time.sleep(0.2)
+    sys.exit(f"Timed out waiting for {label} to unload. Re-run start.")
+
+
+def start():
+    if not (session / "key").is_file():
+        sys.exit("Missing .session/key. Restore the key already registered on ppflight.")
+    node = shutil.which("node")
+    if not node:
+        sys.exit("Node.js is required on PATH.")
+    path = str(Path(node).parent) + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    ssh_options = [
+        "/usr/bin/ssh", "-NT", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+        "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=20",
+        "-o", "ServerAliveCountMax=3",
+    ]
+    commands = (
+        [node, str(runtime / "supergateway"),
+         "--stdio", shlex.join([node, str(runtime / "desktop-commander")]),
+         "--outputTransport", "streamableHttp", "--stateful", "--host", "127.0.0.1",
+         "--port", "18761", "--apiKeyFile", str(session / "key"),
+         "--healthEndpoint", "/healthz", "--logLevel", "info"],
+        [*ssh_options, "-R", "127.0.0.1:18761:127.0.0.1:18761", "ppflight"],
+        [*ssh_options, "-L", "127.0.0.1:18762:127.0.0.1:3001", "ppflight"],
+    )
+    agents.mkdir(exist_ok=True)
+    for label, command in zip(jobs, commands):
+        plist = agents / f"{label}.plist"
+        log = str(session / (label.rsplit(".", 1)[-1] + ".launch.log"))
+        env = {"PATH": path}
+        if label == jobs[0]:
+            env.update(HOME=str(session), DO_NOT_TRACK="1")
+        settings = dict(Label=label, ProgramArguments=command, WorkingDirectory=str(project),
+                        EnvironmentVariables=env, RunAtLoad=True, KeepAlive=True,
+                        ThrottleInterval=10, StandardOutPath=log, StandardErrorPath=log)
+        data = plistlib.dumps(settings)
+        changed = not plist.exists() or plist.read_bytes() != data
+        if changed:
+            plist.write_bytes(data)
+        launch("enable", f"{domain}/{label}")
+        is_loaded = loaded(label)
+        if is_loaded and changed:
+            launch("bootout", f"{domain}/{label}")
+            wait_unloaded(label)
+            is_loaded = False
+        if not is_loaded:
+            launch("bootstrap", domain, str(plist))
+    print("Login startup enabled for the Mac gateway, ppflight tunnel and local forward.")
+
+
+if len(sys.argv) == 1 or sys.argv[1:] == ["start"]:
+    start()
+elif sys.argv[1:] == ["status"]:
+    subprocess.run(["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                    "ppflight", "/root/.local/bin/claude mcp list"], check=True)
+elif sys.argv[1:] == ["stop"]:
+    for label in reversed(jobs):
+        launch("disable", f"{domain}/{label}")
+        launch("bootout", f"{domain}/{label}", check=False)
+    print("Stopped and disabled login startup.")
+else:
+    sys.exit("Usage: ./mac-mcp [start|status|stop]")
