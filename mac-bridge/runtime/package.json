@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "@wonderwhy-er/desktop-commander": "^0.3.4",
+    "supergateway": "4.4.0"
+  }
+}

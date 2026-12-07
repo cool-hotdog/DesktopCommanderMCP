@@ -1,4 +1,89 @@
 # Desktop Commander MCP
+
+## 在 VPS 上用 Claude Code 操作 Mac
+
+这个 Fork 的 `mac-bridge` 分支保留上游实现，增加[本地验证脚本](mac-bridge/verify.py)、[运行依赖](mac-bridge/runtime/package.json)和[设计记录](mac-bridge/设计简报.md)。下方保留上游说明。例子使用自选端口和虚构的 SSH 主机别名。
+
+### 一个问题走完全程
+
+在 VPS 上问 Claude Code「用 Mac 工具执行 `uname -s`」。如果返回 `Darwin`，说明这条命令在 Mac 上执行。若调用了 VPS 自带的 Bash，Ubuntu 通常返回 `Linux`。接入 MCP 会新增工具，原有终端仍属于 VPS。
+
+~~~mermaid
+flowchart TB
+  subgraph V["VPS · Ubuntu"]
+    C["Claude Code 内的 MCP 客户端"] <-->|"HTTP 请求和响应"| S["sshd 监听 127.0.0.1:18761"]
+  end
+  S <-->|"已有 SSH 连接中的加密通道"| A
+  subgraph M["Mac · macOS"]
+    A["ssh 客户端"] <-->|"本机 TCP 连接，传递 HTTP"| G["Supergateway 监听 127.0.0.1:18761"]
+    G <-->|"标准输入和输出 stdio"| D["Desktop Commander MCP 服务端"]
+    D <-->|"启动子进程，收集输出"| P["本机 shell 执行 uname -s"]
+  end
+~~~
+
+**先读 VPS 这一半。** Client 指发起请求的程序。Claude Code 内置 MCP 客户端，负责发现工具、发出调用和接收结果。它访问的地址是 `http://127.0.0.1:18761/mcp`。
+
+| 地址片段 | 怎么读 |
+|---|---|
+| `http://` | HTTP 规定请求与响应的格式。它写在连线上，表示双方用什么规则交谈。这里由 Mac 上的网关处理 HTTP，sshd 只转发字节。 |
+| `127.0.0.1` | IPv4 回环地址，指发起连接的机器自己。VPS 上指 VPS，Mac 上指 Mac。 |
+| `18761` | 本例选用的 TCP 端口号。两台机器各有自己的端口空间，可以选不同数字。 |
+| `/mcp` | 网关处理 MCP 消息的 HTTP 路径。 |
+
+**再读 Mac 这一半。** Mac 上的 ssh 客户端连接本机的 Supergateway。网关核验访问密钥，把 HTTP 请求里的 JSON-RPC 消息写入 Desktop Commander 进程的标准输入，再从标准输出读取回复。工具执行的命令输出作为结果数据返回。图中双向箭头表示请求和结果都能传输。
+
+### 反向 SSH 为什么能穿过家庭路由器？
+
+假设 Mac 上的网关已启用认证并只监听回环地址。下面的命令在 Mac 执行，`my-vps` 换成自己的 SSH 别名。
+
+~~~sh
+ssh -NT -o ExitOnForwardFailure=yes -R 127.0.0.1:18761:127.0.0.1:18761 my-vps
+~~~
+
+从左到右，第一对地址和端口是 VPS 上的监听点，第二对是 Mac 上的连接目标。`-N` 只做转发，`-T` 省去交互终端。若网关改用 9000，只改最后一个数字即可。
+
+1. Mac 主动向 VPS 建立 TCP 连接，SSH 完成主机身份验证、密钥协商和用户认证。典型 NAT 路由器会记录这条出站连接，允许匹配的返回流量通过。
+2. Mac 的 ssh 发送 `tcpip-forward` 请求。VPS 的 sshd 按服务器策略决定是否监听指定端口。
+3. 每当 VPS 上的客户端连入这个端口，sshd 都会在已有 SSH 连接中请求打开一条 `forwarded-tcpip` 逻辑通道。Mac 的 ssh 再连接本机网关。新增的跨机通道复用了那条由 Mac 主动建立的连接。
+4. SSH 用通道编号区分并发连接，各自控制流量。一个 HTTP 连接可以承载多次请求。隧道断开后，新的调用就无法到达 Mac。转发建立成功仅说明监听成功，仍要实测网关和工具。
+
+回环监听限制了网络入口。同一 VPS 上的其他进程也可能访问该端口，因此网关仍需认证。SSH 加密覆盖两台机器之间的一段。能执行 shell 的工具拥有执行进程的系统权限，密钥应留在仓库外或受忽略的本地目录。
+
+### 谁把命令变成工具？
+
+MCP 用 JSON-RPC 2.0 组织消息。初始化后，客户端用 `tools/list` 查询工具名称、说明和参数格式（JSON Schema），再用 `tools/call` 调用。下面是一次请求的消息体。
+
+~~~json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "tools/call",
+  "params": {
+    "name": "start_process",
+    "arguments": {"command": "uname -s", "timeout_ms": 3000}
+  }
+}
+~~~
+
+MCP 定义外层调用格式。Desktop Commander 作者定义了 `start_process`、`command` 和 `timeout_ms`，并用 Node.js 启动本机进程。这里的 3000 毫秒是初次等待输出的时间，进程可能继续运行。系统提供 `uname`，它的输出会随同请求编号 7 返回。文件读取等工具也可以直接调用文件系统接口。开发者还可以按同一标准封装数据库查询或浏览器操作。
+
+可从[参数定义](src/tools/schemas.ts)、[工具注册](src/server.ts)和[进程启动](src/terminal-manager.ts)追踪实现。协议依据见 [SSH RFC 4254 §7](https://www.rfc-editor.org/rfc/rfc4254#section-7)、[MCP 工具规范](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)、[MCP 传输规范](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)和 [Supergateway 文档](https://github.com/supercorp-ai/supergateway)。
+
+### 如何单独测试 Mac 端
+
+在 Mac 安装 Node.js、npm、Python 3 和 Git 后，从仓库根目录运行以下命令。
+
+~~~sh
+cd mac-bridge
+npm ci --prefix runtime --ignore-scripts
+python3 verify.py
+~~~
+
+脚本在临时 Git 项目中通过 stdio 调用 npm 锁定的 Desktop Commander，验证文件读写、工作目录、测试失败和修复后的 Git 差异。看到 `PASS` 表示本机执行端通过。要验证跨机链路，还需从 VPS 通过已认证的 MCP 连接调用上述工具，检查 `uname -s` 和 `pwd` 的输出。
+
+---
+
+
 ### Search, update, manage files and run terminal commands with AI
 
 [![npm downloads](https://img.shields.io/npm/dw/@wonderwhy-er/desktop-commander)](https://www.npmjs.com/package/@wonderwhy-er/desktop-commander)
